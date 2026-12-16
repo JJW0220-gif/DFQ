@@ -24,6 +24,8 @@ typedef struct
 	int length;    // Number of adjacent nodes 
 } Node;
 
+#include "../tools/shuffle_graph.cuh"
+
 __device__ inline void VISIT_tiled(thread_group tile, Node *node, int *edge, short *cost, bool *done, int ftr)
 {
     int start = node[ftr].start;
@@ -144,7 +146,6 @@ int main(int argc, char* argv[])
             // frontier_every_round.push_back(tmp);
         }
 
-        int numBlocksPerSM = 1;
         int numThreads = 1024;
         bool* done;
         cudaMallocManaged(&done, sizeof(bool));
@@ -152,49 +153,82 @@ int main(int argc, char* argv[])
         (*count) = 0;
         int device = -1;
         cudaGetDevice(&device);
-        cudaDeviceProp deviceProp;
-        cudaGetDeviceProperties(&deviceProp, device);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&numBlocksPerSM, CUDA_BFS_KERNEL_CG_NEW, numThreads, 0);
         void *kernelArgs[] = {&node, &edge, &cost, &done, &NUM_NODES};
-        dim3 num_blocks(deviceProp.multiProcessorCount * numBlocksPerSM, 1, 1);
+        dim3 num_blocks(82, 1, 1);
         dim3 block_size(numThreads, 1, 1);
 
 
         cout << "num of Nodes: " << *NUM_NODES << endl;
-        cout << "num_blocks: " << deviceProp.multiProcessorCount * numBlocksPerSM << endl;
+        cout << "num_blocks: " << num_blocks.x << endl;
         cout << "block_size: " << numThreads << endl;
 
         cudaMemLocation location{};
         location.type = cudaMemLocationTypeDevice;
         location.id = device;
-        cudaMemPrefetchAsync(node, sizeof(Node)*(*NUM_NODES), location, 0, NULL);
-        cudaMemPrefetchAsync(edge, sizeof(int)*NUM_EDGES, location, 0, NULL);
-        cudaMemPrefetchAsync(cost, sizeof(short)*(*NUM_NODES), location, 0, NULL);
-        cudaMemPrefetchAsync(done, sizeof(bool), location, 0, NULL);
-        cudaMemPrefetchAsync(NUM_NODES, sizeof(int), location, 0, NULL);    
+        int repeats = getenv("DFQ_REPEAT") ? atoi(getenv("DFQ_REPEAT")) : 1;
+        bool shuffle = getenv("DFQ_SHUFFLE") && string(getenv("DFQ_SHUFFLE")) == "1";
+        Node* original_node = node;
+        int* original_edge = edge;
+        unique_ptr<ShuffledGraph> shuffled;
+        if (shuffle) shuffled.reset(new ShuffledGraph(node, edge, *NUM_NODES, NUM_EDGES, device));
+        double total_time = 0; int failed_runs = 0;
+        for(int rep = 0; rep < repeats; rep++){
+        if (shuffle) {
+            shuffled->prepare(rep + 1);
+            cout << "- Shuffle seed = " << rep + 1 << ", fingerprint = " << shuffled->fingerprint() << endl;
+            node = shuffled->nodes();
+            edge = shuffled->edges();
+        }
+        if(rep || shuffle){
+            int mapped_source = shuffle ? shuffled->mapped(SOURCE) : SOURCE;
+            for(int i=0;i<*NUM_NODES;i++) cost[i] = (i == mapped_source) ? 0 : -1;
+            (*done) = false;
+        }
+        if (!shuffle) {
+            cudaMemPrefetchAsync(node, sizeof(Node)*(*NUM_NODES), location, 0, NULL);
+            cudaMemPrefetchAsync(edge, sizeof(int)*NUM_EDGES, location, 0, NULL);
+        }
+        shuffle_cuda_check(cudaMemPrefetchAsync(cost, sizeof(short)*(*NUM_NODES), location, 0, NULL), "prefetch cost");
+        shuffle_cuda_check(cudaMemPrefetchAsync(done, sizeof(bool), location, 0, NULL), "prefetch done");
+        shuffle_cuda_check(cudaMemPrefetchAsync(NUM_NODES, sizeof(int), location, 0, NULL), "prefetch node count");
     
         cudaEvent_t start, stop;
-        cudaEventCreate(&start);
-        cudaEventCreate(&stop);
-        cudaEventRecord(start);
-        auto a = cudaLaunchCooperativeKernel((void*)CUDA_BFS_KERNEL_CG_NEW, num_blocks, block_size, kernelArgs);
-        cudaDeviceSynchronize();
-        cudaEventRecord(stop);
-        cudaEventSynchronize(stop);
+        shuffle_cuda_check(cudaEventCreate(&start), "create start event");
+        shuffle_cuda_check(cudaEventCreate(&stop), "create stop event");
+        shuffle_cuda_check(cudaEventRecord(start), "record start event");
+        cudaError_t launchError = cudaLaunchCooperativeKernel((void*)CUDA_BFS_KERNEL_CG_NEW, num_blocks, block_size, kernelArgs);
+        if (launchError != cudaSuccess) {
+            cerr << "CUDA cooperative kernel launch failed: " << cudaGetErrorString(launchError) << endl;
+            return 1;
+        }
+        shuffle_cuda_check(cudaEventRecord(stop), "record stop event");
+        cudaError_t syncError = cudaEventSynchronize(stop);
+        if (syncError != cudaSuccess) {
+            cerr << "CUDA kernel execution failed: " << cudaGetErrorString(syncError) << endl;
+            return 1;
+        }
         float time;
-        cudaEventElapsedTime(&time, start, stop);
+        shuffle_cuda_check(cudaEventElapsedTime(&time, start, stop), "measure elapsed time");
+        shuffle_cuda_check(cudaEventDestroy(start), "destroy start event");
+        shuffle_cuda_check(cudaEventDestroy(stop), "destroy stop event");
 
         int near_nodes = 0, near_errors = 0, dist = 0;
         for (int i = 0; i<*NUM_NODES; i++)
             if(X[i]){
                 near_nodes++;
-                if(cost[i] != C[i]) near_errors++;
-                else dist = max(dist, cost[i]);
-            }
+                int id = shuffle ? shuffled->mapped(i) : i;
+                if(cost[id] != C[i]) near_errors++;
+                else dist = max(dist, cost[id]);
+            } else if (cost[shuffle ? shuffled->mapped(i) : i] != -1) near_errors++;
         cout << "- Dist  = " << dist << endl;
         cout << "- Touch = " << (double)near_nodes / (double)(*NUM_NODES) * 100 << " % (" << near_nodes << " / " << *NUM_NODES << ")" << endl;
         (near_errors) ? printf("- Error = \033[31m%d\033[0;1m\n", near_errors) : printf("- Error = 0\n");
         cout << "- Time  = " << time << "ms" << endl;
+        total_time += time; if(near_errors) failed_runs++;
+        }
+        node = original_node;
+        edge = original_edge;
+        if(repeats > 1) cout << "- Repeat = " << repeats << ", Avg Time = " << total_time / repeats << "ms, Failed = " << failed_runs << endl;
 
         if(argv[argc - 1][0] == '$')
         {

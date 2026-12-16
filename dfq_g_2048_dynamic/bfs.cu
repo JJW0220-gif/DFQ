@@ -169,7 +169,6 @@ int main(int argc, char* argv[])
             // frontier_every_round.push_back(tmp);
         }
 
-        int numBlocksPerSM = 1;
         int numThreads = 1024;
         bool* done;
         cudaMallocManaged(&done, sizeof(bool));
@@ -177,17 +176,7 @@ int main(int argc, char* argv[])
         (*count) = 0;
         int device = -1;
         cudaGetDevice(&device);
-        cudaDeviceProp deviceProp;
-        cudaGetDeviceProperties(&deviceProp, device);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &numBlocksPerSM,
-            CUDA_BFS_KERNEL_CG_NEW,
-            numThreads,
-            0
-        );
-
-        // 先固定 170 CTA，與目前 DFQ-S 測試一致
-        dim3 num_blocks(170, 1, 1); // fixed cooperative grid size
+        dim3 num_blocks(82, 1, 1);
         dim3 block_size(numThreads, 1, 1);
 
         // Global Memory 配置
@@ -238,8 +227,16 @@ int main(int argc, char* argv[])
         cudaEventCreate(&start);
         cudaEventCreate(&stop);
         cudaEventRecord(start);
-        auto a = cudaLaunchCooperativeKernel((void*)CUDA_BFS_KERNEL_CG_NEW, num_blocks, block_size, kernelArgs);
-        cudaDeviceSynchronize();
+        cudaError_t launchError = cudaLaunchCooperativeKernel((void*)CUDA_BFS_KERNEL_CG_NEW, num_blocks, block_size, kernelArgs);
+        if (launchError != cudaSuccess) {
+            cerr << "CUDA cooperative kernel launch failed: " << cudaGetErrorString(launchError) << endl;
+            return 1;
+        }
+        cudaError_t syncError = cudaDeviceSynchronize();
+        if (syncError != cudaSuccess) {
+            cerr << "CUDA kernel execution failed: " << cudaGetErrorString(syncError) << endl;
+            return 1;
+        }
         cudaEventRecord(stop);
         cudaEventSynchronize(stop);
         float time;

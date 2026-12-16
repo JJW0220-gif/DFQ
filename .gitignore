@@ -1,0 +1,5 @@
+/datasets/
+/tools/edge_to_csr
+/tools/graph500_edges
+/tools/verify_csr
+/results/
