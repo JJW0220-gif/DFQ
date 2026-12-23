@@ -65,6 +65,7 @@ srun -p nvidia --gres=gpu:nvidia:1 --cpus-per-task=2 -t 00:05:00 \
 | 名稱 | 編譯旗標 | 程式位置 | 做的事 |
 | --- | --- | --- | --- |
 | A — Adaptive Scanning | `-DDFQ_ADAPTIVE_SCAN` | [dfq_s_2048/bfs.cu](./dfq_s_2048/bfs.cu) 的 BFS 掃描迴圈；範圍計算在 [tools/dfq_balanced_scan.cuh](./tools/dfq_balanced_scan.cuh) | 頂點數不超過 `82 × 1024 = 83,968` 時，平均分配連續掃描範圍給各 CTA；更大的圖沿用原始掃描分配。改善掃描頂點分配，不保證 frontier 或邊數也平均。 |
+| Tail-aware balanced scan（實驗模式） | `-DDFQ_BALANCED_SCAN` | 同一掃描迴圈與 [tools/dfq_balanced_scan.cuh](./tools/dfq_balanced_scan.cuh) | 對所有圖大小都將完整 vertex range 平均切給 CTA；包含大於 83,968 的圖。這是既有掃描模式，不改變 A 的門檻行為；50 圖 load profile 見 `tools/benchmark_tail_aware_imbalance.sh`，八資料集 scan timing 可執行 `bash tools/benchmark_warp_datasets.sh --all-scan-modes`。 |
 | F — Graph Fast Path + Rotating Edge Splitting | `-DDFQ_EDGE_SPLIT -DDFQ_EDGE_ROTATE -DDFQ_EDGE_FASTPATH` | [dfq_s_2048/bfs.cu](./dfq_s_2048/bfs.cu) 的 CSR 出度統計、kernel dispatch 和高出度鄰居處理 | 全圖最大出度低於 2048 時選擇不含 splitting 的 kernel；否則把當層出度至少 2048 的 frontier 頂點列入清單，由多個 CTA 分塊處理其既有 CSR 鄰居。不同高出度頂點輪換起始 CTA。 |
 | K — Known Level | `-DDFQ_KNOWN_LEVEL` | 同一檔案中的 `VISIT_tiled` 及 edge-splitting visiting 路徑 | 利用目前 BFS 迭代層 `iter`，將新發現頂點距離設為 `iter + 1`，不必再讀取 frontier 頂點距離後加一；不需要預先提供整張圖的最大 BFS 深度。 |
 
@@ -99,6 +100,9 @@ srun -p nvidia --gres=gpu:nvidia:1 --cpus-per-task=2 -t 00:05:00 \
 | `tools/benchmark_adaptive_edge.sh sources OFFSET` | 在 Graph500、soc-catster 使用最大度數、中位數及隨機 sources 測試，並收集逐層插樁資料。 |
 | `tools/benchmark_synthetic_scans.sh OFFSET` | 對 50 張合成圖測量掃描版本；需先準備研究用合成圖 corpus。 |
 | `tools/benchmark_three_factor.sh OFFSET` | 在八個原始測資及 50 張合成圖測試 A/F/K 全部八種組合。 |
+| `tools/benchmark_bfk.sh OFFSET` | 在八個原始測資及 50 張合成圖測試 B/F/K 八組消融，並在同批次比較 A+F+K。 |
+| `tools/benchmark_afk_imbalance.sh [RESULTS_DIR]` | 在 50 張合成圖比較 Base 與 A+F+K 的 GPU per-CTA 邊工作量；需有 RTX 5090／Slurm GPU 和既有合成圖 corpus。 |
+| `tools/benchmark_tail_aware_imbalance.sh [RESULTS_DIR]` | 在 50 張合成圖比較 Base、A、全範圍 balanced scan、AFK 與 balanced+F+K 的 GPU per-CTA 邊工作量。 |
 | `tools/benchmark_three_factor_repeat.sh 2` | 使用第一批保存的執行檔，以另一個順序重測八個原始測資；需保留 `results/three-factor-20261215-141343/`。 |
 
 `OFFSET` 用來輪換同一批版本的執行順序，不代表新增不同資料排列。常用操作：
@@ -107,6 +111,19 @@ srun -p nvidia --gres=gpu:nvidia:1 --cpus-per-task=2 -t 00:05:00 \
 # A/F/K 八組消融，涵蓋八個真實測資及 50 張合成圖
 bash tools/benchmark_three_factor.sh 0
 bash tools/benchmark_three_factor.sh 4
+
+# B/F/K 八組消融，並在同一批次加入 A+F+K 對照
+bash tools/benchmark_bfk.sh 0
+
+# 比較 Base 與 A+F+K 在 50 張合成圖上的 GPU CTA 邊工作量
+bash tools/benchmark_afk_imbalance.sh results/afk-imbalance-new
+# 若批次中斷，保留已完成圖並續跑
+bash tools/benchmark_afk_imbalance.sh --resume results/afk-imbalance-new
+
+# 評估全 vertex range 平均切分是否改善 50 圖的 CTA 負載
+bash tools/benchmark_tail_aware_imbalance.sh results/tail-aware-imbalance-new
+# 若 batch 中斷，保留已完成圖並續跑
+bash tools/benchmark_tail_aware_imbalance.sh --resume results/tail-aware-imbalance-new
 
 # 對既有第一批執行檔重測八個真實測資
 bash tools/benchmark_three_factor_repeat.sh 2
@@ -122,8 +139,11 @@ A/F/K 三因子腳本要求八個 `datasets/csr/*.txt` 輸入，以及位於 `re
 
 ```sh
 python3 tools/test_summarize_three_factor.py
+python3 tools/test_summarize_bfk.py
 python3 tools/test_summarize_adaptive_edge.py
 python3 tools/test_edge_skew.py
+python3 tools/test_summarize_afk_imbalance.py
+python3 tools/test_summarize_tail_aware_imbalance.py
 ```
 
 ## 5. 這個專案加入了哪些改動
@@ -132,7 +152,7 @@ python3 tools/test_edge_skew.py
 - 加入其他掃描排程實驗（warp-striped、balanced）、queue 容量和 frontier/edge 工作量插樁；個別實驗模式不可任意混用，程式有編譯期檢查。
 - 新增 benchmark、彙整及測試腳本，用相同排列比較版本，記錄 GPU identity、輸入／source checksum、逐次時間，並以 CPU BFS 驗證結果。
 - 新增 50 張合成圖的 load-imbalance 模型、受控 edge-skew 實驗和逐層分析；模型 imbalance 指標是工作量估計，**不是 GPU utilization 或 idle time**。
-- 實驗數據和大圖輸入放在 Git 忽略的 `results/`、`datasets/`；研究方法、限制及完整結果見 [result.md](./result.md)、[record.md](./record.md)、[report.md](./report.md) 與 [load-imbalance-study.md](./load-imbalance-study.md)。
+- 實驗數據和大圖輸入放在 Git 忽略的 `results/`、`datasets/`；研究方法、限制及完整結果見 [result.md](./result.md)、[record.md](./record.md)、[record2.md](./record2.md)、[report.md](./report.md) 與 [load-imbalance-study.md](./load-imbalance-study.md)。
 
 **正確性與重現限制：**CPU BFS 通過代表該次輸出與參考結果一致，不代表 kernel 已無資料競爭。原始 kernel 的 `cost`／`done` 有非原子跨執行緒存取風險；部分實驗版本另有不同同步／更新方式。CUDA sanitizer 通過也不能單獨證明無 race。GPU 型號、driver、時脈、Slurm 負載、source 和圖的生成方式都會影響結果；重現論文數據時須留意本機硬體和資料是否相同。
 

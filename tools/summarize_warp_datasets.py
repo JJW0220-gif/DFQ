@@ -94,8 +94,8 @@ print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 print("\n".join(rows))
 print(f"\nGPU: {expected_gpu[0]}, driver {expected_gpu[1]}")
 if all_scan_modes:
-    print("\nTime reduction vs original:")
-    print("| Dataset | Warp-G | Balanced-G | Warp-S | Balanced-S |")
+    print("\nTime reduction vs DFQ-G / DFQ-S:")
+    print("| Dataset | Warp-G vs DFQ-G | Balanced-G vs DFQ-G | Warp-S vs DFQ-S | Balanced-S vs DFQ-S |")
     print("| --- | ---: | ---: | ---: | ---: |")
 else:
     print("\nFaster paired samples (warp vs original):")

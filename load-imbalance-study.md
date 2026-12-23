@@ -10,7 +10,7 @@
 - **100,000 點**：兩種掃描的掃描指標都是 40.45%，雖然所有 CTA 都分到頂點，仍因尾端掃描批次造成各 CTA 總頂點數不均。
 - **星形圖反例**：即使掃描頂點分配相當平均，單一來源頂點在第一層有大量出邊，整體邊工作量指標仍可能很高。**小圖容易出現結構性閒置，不代表大圖一定平衡，也不代表平均分點就能平衡邊負載。**
 
-本研究不測 GPU 執行時間，不能用這個指標直接聲稱加速；既有 appu GPU 時間實驗見 [result.md](./result.md)。
+本研究前四節不測 GPU 執行時間，CPU 工作量模型不能直接聲稱加速。同一批 50 圖上 Base 與 A+F+K 的 GPU per-CTA 邊工作量計數另見第 6 節；既有 appu GPU 時間實驗見 [result.md](./result.md)。
 
 ## 1. 指標定義
 
@@ -109,3 +109,119 @@ python3 tools/test_load_imbalance.py
 針對這 50 張圖，已完成兩批原始、自適應、自適應＋已知層數與強制平均掃描的 GPU 比較，並分析 100,000 點尾端批次及相同尺寸的 edge imbalance。完整逐圖 kernel 結果、host 時間定義、profiler 探索、重現方式與限制見 [BFS 實驗結果](./result.md#50-張合成圖gpu-效能與尾端批次2026-12-15)。此 GPU 實驗不改變本報告指標是 CPU 工作量模型的性質。
 
 另以固定點數、邊數及 BFS 各層工作量的三張受控圖，測試不同出度集中程度及實驗性 edge splitting。包含 GPU 逐 CTA 計數、插樁逐層時間、兩批配對計時，以及 star／appu 的額外對照；詳見 [BFS 實驗結果](./result.md#固定工作量的-edge-skew輪換切分與-gpu-逐層量測2026-12-15)。此切分原型預設不啟用，且在 appu 上退化。
+
+## 6. Base 與 A+F+K 的 GPU CTA 邊工作量（2026-12-23）
+
+沿用上述 50 張圖，每圖以 shuffle seed 1–5 測 Base 和 A+F+K；兩版本使用同一圖、source、seed 和 RTX 5090。共 500 次 BFS，均通過 CPU BFS 正確性比對。GPU 透過既有 `DFQ_EDGE_PROFILE` 插樁，實際記錄每個 BFS 層、每個 CTA 處理的鄰居邊數。掃描頂點的 CTA 分配量則依 kernel 的 CTA index 範圍精確計算，不是硬體閒置時間量測。
+
+邊不均衡度沿用前述定義，先在每層計算 `1 - 該層總邊數 / (82 × 該層最大 CTA 邊數)`，再以各層最大工作量加權。wide edge 只納入 frontier 頂點數至少 82 的層。百分比越低代表各 CTA 的邊工作量較均勻；它不是 GPU idle time 或執行時間。資料以 50 張圖等權平均，五個 permutation 先在每張圖內取平均。
+
+### 每個頂點數的平均指標
+
+| 頂點數 | Base 掃描 | A+F+K 掃描 | Base 邊 | A+F+K 邊 | 邊不均衡改善 | Base wide 邊 | A+F+K wide 邊 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 98.78% | 10.80% | 98.78% | 74.89% | 23.89 pp | 98.78% | 50.36% |
+| 4,096 | 95.12% | 0.10% | 95.60% | 49.51% | 46.09 pp | 95.33% | 32.51% |
+| 14,000 | 83.33% | 0.16% | 86.58% | 30.86% | 55.72 pp | 84.52% | 21.75% |
+| 32,768 | 60.98% | 0.10% | 70.61% | 19.81% | 50.81 pp | 64.37% | 15.89% |
+| 83,967 | 0.00% | 0.00% | 29.18% | 11.16% | 18.02 pp | 10.70% | 10.68% |
+| 83,968 | 0.00% | 0.00% | 29.05% | 11.05% | 18.00 pp | 10.59% | 10.59% |
+| 83,969 | 0.10% | 0.10% | 29.05% | 11.06% | 17.98 pp | 10.62% | 10.62% |
+| 100,000 | 40.45% | 40.45% | 53.95% | 43.93% | 10.02 pp | 43.77% | 43.77% |
+| 160,000 | 4.73% | 4.73% | 29.20% | 12.14% | 17.06 pp | 11.89% | 11.89% |
+| 262,144 | 21.95% | 21.95% | 38.63% | 24.97% | 13.66 pp | 24.87% | 24.87% |
+
+在 50 張等權圖的平均中，Base 邊不均衡度為 **56.06%**，A+F+K 為 **28.94%**，下降 **27.13 個百分點**；A+F+K 在 **30/50 張圖**較低，其餘 20 張相同，沒有圖較差。wide edge 平均由 45.54% 降至 23.29%。F 實際切分只出現在 9 張 star 圖（star-512 的最大出度未達 2,048），共 **45/250** 次 A+F+K 的圖／排列執行。
+
+結果顯示改善來自不同尺度的因素：小圖的 A 將掃描工作分散給 CTA，降低掃描與一般 frontier 邊負載不均；F 則將達到 2,048 出度門檻的 star source 邊工作跨 CTA 分配。較大尺寸的 wide edge 指標幾乎不變，是因被排除的窄 frontier source 層正是高出度切分的工作來源。K 改變距離更新方式，不改變本指標所計算的工作分配。這些資料描述工作量分布，不等於實際閒置時間或效能加速。
+
+### 原始資料與重現
+
+- [實驗摘要與按尺寸表](./results/afk-imbalance-20261223-0758/summary.md)。
+- [逐圖結果](./results/afk-imbalance-20261223-0758/graph-results.csv)、[逐次結果](./results/afk-imbalance-20261223-0758/samples.csv)、[逐層資料](./results/afk-imbalance-20261223-0758/levels.csv)及[逐 CTA 邊數](./results/afk-imbalance-20261223-0758/cta-edge-loads.csv)。
+- 從 repository 根目錄執行 `bash tools/benchmark_afk_imbalance.sh results/afk-imbalance-new`，須有 CUDA `nvcc`、RTX 5090／Slurm `nvidia` partition，以及既有 `results/load-imbalance-20261215/graphs/` 合成圖。若 batch 中斷，可用 `bash tools/benchmark_afk_imbalance.sh --resume results/afk-imbalance-new` 從未完成圖續跑。測試使用 `-DDFQ_EDGE_PROFILE` 記錄 CTA 計數；插樁含 global atomic，可能影響排程，故不以此 binary 的時間作效能比較。
+- 所有 500 次均通過 CPU BFS 驗證；這不能排除 kernel 既有的非原子 `cost`／`done` 資料競爭。原始 GPU logs、執行檔和 source／輸入 SHA256 保存在 Git 忽略的 `results/`，新的 clone 不會自動包含。
+
+## 7. 全 vertex range 平均切分：Tail-aware scan（2026-12-23）
+
+建議的尾端感知分配其實已有實作：`-DDFQ_BALANCED_SCAN` 使用 `dfq_balanced_scan_bounds`，對所有圖大小都將整段 vertex range 切成 82 個連續區間。這與 `-DDFQ_ADAPTIVE_SCAN` 的差異在於：A 只在 `N ≤ 83,968` 時使用平均分段，大圖會回到原始分配；balanced 模式則不切回。為免改變既有 A/A+F+K 結果，本次將 balanced 模式當成獨立實驗，沒有改預設 kernel 或 A 的行為。
+
+在 `N=100,000` 時，完整均分給 82 個 CTA 後，42 個 CTA 分配 1,220 個 vertices，40 個分配 1,219 個；依本研究指標，其 vertex-count imbalance 為約 **0.04%**，相較 A 的 **40.45%**。這只說明掃描 vertex 數量，不保證實際 edge 工作或執行時間也有同幅度改善。
+
+### 50 圖 GPU per-CTA profile
+
+在 RTX 5090、driver `595.112.07` 上，對同一批圖和相同 shuffle seeds 1–5，收集 Base、A、balanced、A+F+K、balanced+F+K 五種版本的每層、每 CTA edge counters，共 **1,250 次 BFS**；全部與 CPU BFS 結果相符。掃描不均衡度按程式中的 CTA range 計算，edge 不均衡度則由 GPU 插樁實際計數。
+
+| 頂點數 | A scan | Balanced scan | A edge | Balanced edge | A+F+K edge | Balanced+F+K edge | A edge 改善 | A+F+K edge 改善 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 10.80% | 10.80% | 74.89% | 74.89% | 74.89% | 74.89% | 0.00 pp | 0.00 pp |
+| 4,096 | 0.10% | 0.10% | 53.82% | 53.82% | 49.51% | 49.51% | 0.00 pp | 0.00 pp |
+| 14,000 | 0.16% | 0.16% | 41.71% | 41.71% | 30.86% | 30.86% | 0.00 pp | 0.00 pp |
+| 32,768 | 0.10% | 0.10% | 34.83% | 34.83% | 19.81% | 19.81% | 0.00 pp | 0.00 pp |
+| 83,967 | 0.00% | 0.00% | 29.16% | 29.16% | 11.16% | 11.16% | 0.00 pp | 0.00 pp |
+| 83,968 | 0.00% | 0.00% | 29.05% | 29.05% | 11.05% | 11.05% | 0.00 pp | 0.00 pp |
+| 83,969 | 0.10% | 0.10% | 29.05% | 29.05% | 11.06% | 11.06% | 0.00 pp | 0.00 pp |
+| 100,000 | 40.45% | 0.04% | 53.95% | 28.43% | 43.93% | 11.84% | 25.53 pp | 32.09 pp |
+| 160,000 | 4.73% | 0.04% | 29.20% | 26.17% | 12.14% | 8.29% | 3.03 pp | 3.85 pp |
+| 262,144 | 21.95% | 0.00% | 38.63% | 24.75% | 24.97% | 7.36% | 13.88 pp | 17.61 pp |
+
+50 張等權圖的平均 scan imbalance 從 A 的 **7.84%** 降至 balanced 的 **1.13%**；A+F+K 的 edge imbalance 從 **28.94%** 降至 balanced+F+K 的 **23.58%**。後者在 **15/50** 張圖改善、35 張相同、沒有圖變差。改善集中在大於 83,968 點的圖：其餘尺寸的兩種掃描範圍原本就相同。83,969 點雖超過門檻，但每 CTA 的分配數量直方圖與 A 相同，因此此指標沒有顯示改善。
+
+這支持「全域均分能解決尾端 vertex-count imbalance」，但不能直接推論成同幅度的 kernel 加速；per-CTA counters 是工作量而非實際閒置時間。插樁使用 global atomics，可能影響執行排程；這次 profile 不以插樁版時間做效能結論。
+
+### 既有 kernel 時間對照
+
+兩批 `tools/benchmark_synthetic_scans.sh` 各對 50 張圖、每版本每圖重複 100 次；以下為 RTX 5090、driver `595.112.07` 的合併平均。數值是每次 BFS 的 GPU kernel 時間（ms），每個尺寸將五種圖形家族等權平均。`balanced` 使用 `-DDFQ_BALANCED_SCAN`，A 使用 `-DDFQ_ADAPTIVE_SCAN`。
+
+| 頂點數 | Original (ms) | A (ms) | Balanced (ms) | Balanced 相較 A |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 0.023755 | 0.020941 | 0.020548 | +1.88% |
+| 4,096 | 0.041007 | 0.030753 | 0.030230 | +1.70% |
+| 14,000 | 0.060523 | 0.050703 | 0.050450 | +0.50% |
+| 32,768 | 0.093147 | 0.086719 | 0.086418 | +0.35% |
+| 83,967 | 0.251040 | 0.248416 | 0.247896 | +0.21% |
+| 83,968 | 0.250154 | 0.247869 | 0.247611 | +0.10% |
+| 83,969 | 0.235974 | 0.231805 | 0.232676 | -0.38% |
+| 100,000 | 0.306786 | 0.301463 | 0.293099 | +2.77% |
+| 160,000 | 0.423289 | 0.416541 | 0.414326 | +0.53% |
+| 262,144 | 0.693386 | 0.682279 | 0.673432 | +1.30% |
+
+把 50 張圖等權平均後，Original、A、Balanced 分別為 **0.237906、0.231749、0.229669 ms**；Balanced 相較 A 平均快 **0.90%**。Balanced 在兩批各有 **33/50** 張圖的平均 kernel time 較 A 短。100,000 點是改善最明顯的尺寸（2.77%）；其他尺寸差距小，83,969 點反而慢 0.38%。因此改善不是所有圖都一致，也不可只從 vertex-count imbalance 推論效能。這是 scan-only 比較，不代表 balanced+F+K 的執行時間。完整原始摘要：[第一批](./results/synthetic-scans-20261215-122746/summary.md)、[第二批](./results/synthetic-scans-20261215-123131/summary.md)。
+
+### 八個真實 benchmark dataset 的 scan timing
+
+使用 `bash tools/benchmark_warp_datasets.sh --all-scan-modes`，在 RTX 5090、driver `595.112.07` 上測試八個資料集；每一資料集的七種版本在同一張實體 GPU 上依輪換順序執行，每版本 100 次，使用相同 shuffle seeds 1–100。共 5,600 次 BFS，皆通過 CPU BFS（`Error = 0`）驗證。下列時間為每次 BFS 的 GPU kernel 平均時間（ms）；Balanced-G/S 對應 `-DDFQ_BALANCED_SCAN`，而 DFQ-G/S 是未啟用 A 的原始版本。
+
+| Dataset | BASE | DFQ-S | Warp-S | Balanced-S | Balanced-S 相較 DFQ-S |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| amazon0302 | 0.048721 | 0.033681 | 0.036589 | 0.034298 | -1.83% |
+| appu | 0.061381 | 0.062797 | 0.049142 | 0.048619 | +22.58% |
+| com-lj | 4.617068 | 2.642665 | 2.658875 | 2.666984 | -0.92% |
+| com-orkut | 7.176926 | 4.946011 | 5.003573 | 4.996335 | -1.02% |
+| graph500-scale18-ef16 | 1.125551 | 1.018031 | 1.016578 | 0.992869 | +2.47% |
+| soc-catster | 2.042693 | 1.861265 | 1.871665 | 1.874592 | -0.72% |
+| web-BerkStan | 4.400390 | 3.056349 | 3.296144 | 3.038095 | +0.60% |
+| web-Google | 0.568746 | 0.384767 | 0.391278 | 0.380603 | +1.08% |
+
+下表列出 Warp 與 Balanced 相對於相同 G/S 基礎版本的平均時間變化，正值代表較快：
+
+| Dataset | Warp-G vs DFQ-G | Balanced-G vs DFQ-G | Warp-S vs DFQ-S | Balanced-S vs DFQ-S |
+| --- | ---: | ---: | ---: | ---: |
+| amazon0302 | -5.20% | -1.12% | -8.63% | -1.83% |
+| appu | +24.02% | +22.42% | +21.74% | +22.58% |
+| com-lj | +0.28% | -0.27% | -0.61% | -0.92% |
+| com-orkut | -0.11% | +0.59% | -1.16% | -1.02% |
+| graph500-scale18-ef16 | +0.13% | +4.22% | +0.14% | +2.47% |
+| soc-catster | -1.68% | +2.72% | -0.56% | -0.72% |
+| web-BerkStan | -4.05% | -0.10% | -7.85% | +0.60% |
+| web-Google | -0.30% | +0.69% | -1.69% | +1.08% |
+
+Balanced-S 的平均時間在 **4/8** 個資料集優於 DFQ-S；以每個 dataset 等權的幾何平均計算，快 **2.53%**，但這個結果主要受 appu 的 22.58% 改善影響，其他資料集的差異大多在約 1% 內且方向不一致。Balanced-S 相較 Warp-S 在 6/8 個資料集平均較快。這些資料**沒有測 A（`-DDFQ_ADAPTIVE_SCAN`）或 A+F+K**，不能據此宣稱 balanced 對真實資料集勝過 A/AFK；它們與 50 張圖的 Original/A/Balanced 測量是不同的比較組。
+
+完整輸出、逐次 GPU logs、GPU identity、輸入雜湊與彙整表保存在[八資料集 timing 結果](./results/warp-datasets-20261223-084526/summary.md)。可用上述命令重現；彙整器也會檢查每個版本 100 個 fingerprints 一致、每次 BFS 正確，以及同資料集版本使用相同實體 GPU。
+
+### 重現與原始資料
+
+- [本次 profile 摘要](./results/tail-aware-imbalance-20261223-0840/summary.md)、[逐圖結果](./results/tail-aware-imbalance-20261223-0840/graph-results.csv)、[逐次結果](./results/tail-aware-imbalance-20261223-0840/samples.csv)、[逐層資料](./results/tail-aware-imbalance-20261223-0840/levels.csv)、[逐 CTA edge counters](./results/tail-aware-imbalance-20261223-0840/cta-edge-loads.csv)。
+- 從 repository 根目錄執行 `bash tools/benchmark_tail_aware_imbalance.sh results/tail-aware-imbalance-new`；若 batch 中斷，使用 `bash tools/benchmark_tail_aware_imbalance.sh --resume results/tail-aware-imbalance-new` 繼續。需 CUDA `nvcc`、RTX 5090／Slurm `nvidia` partition，及 `results/load-imbalance-20261215/graphs/` 合成圖。
+- 原始 logs、執行檔和 hashes 位於 Git 忽略的 `results/`，新 clone 不會自動包含。CPU BFS 通過也不能排除 kernel 既有的非原子 `cost`／`done` 資料競爭。

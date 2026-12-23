@@ -44,6 +44,7 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("appu", result.stdout)
         self.assertIn("Balanced-G", result.stdout)
+        self.assertIn("Time reduction vs DFQ-G / DFQ-S", result.stdout)
         self.assertIn("+75.00%", result.stdout)
         self.assertIn("-50.00%", result.stdout)
 
