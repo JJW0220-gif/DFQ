@@ -1,349 +1,145 @@
-# BFS benchmark datasets
+# DFQ CUDA BFS 操作指南
 
-The local `datasets/csr/` directory contains inputs for the BFS executables.
-For example, from the repository root:
+本文件說明如何準備資料、編譯與執行 BFS、使用實驗腳本，以及目前加入的實驗性程式改動。原本的 README 已完整保留為 [data.md](./data.md)；資料集來源、CSR 重建指令和歷史實驗細節請參閱該文件及 [result.md](./result.md)、[record.md](./record.md)。
 
-```sh
-./base/bfs datasets/csr/amazon0302.txt
-./dfq_s_2048/bfs datasets/csr/graph500-scale18-ef16.txt
-```
+## 1. 環境需求
 
-The `datasets/` directory is ignored by Git because the data is large; it will
-not be present in a fresh clone. The original archives and the Graph500
-generator are in `datasets/raw/`. The BFS programs launch 82 CTAs with 1024
-threads each, matching the paper's main RTX 3090 setup. Cooperative launch
-requires a GPU that can run all 82 CTAs concurrently; a smaller device may
-reject the launch. Running on an RTX 5090 keeps the same launch dimensions,
-but does not reproduce the paper's GPU hardware or necessarily use the
-entire device.
-
-Rebuild after changing a CUDA source file, for example:
+- NVIDIA GPU、相容的 CUDA Toolkit／`nvcc`。
+- 執行單一 BFS 需要 GPU 支援 cooperative launch，並能同時執行程式要求的 82 個 CTA（每 CTA 1024 threads）；否則 kernel launch 可能失敗。
+- benchmark 腳本會使用 Slurm 的 `srun`，並要求 `nvidia` partition 和一張 GPU。非 Slurm 環境可編譯、執行單一 BFS，但不能直接執行這些 GPU benchmark 腳本。
+- repository 根目錄下的 `datasets/csr/` 必須有對應輸入。大型資料集未納入 Git；取得來源及重建 CSR 的指令見 [data.md](./data.md)。
 
 ```sh
-nvcc -O3 -arch=sm_120 base/bfs.cu -o base/bfs
+nvcc --version
+ls datasets/csr
 ```
 
-`sm_120` targets the RTX 5090; for an RTX 3090, use `sm_86` instead.
+## 2. 編譯與執行單次 BFS
 
-## Per-run vertex reshuffling
+六個實作目錄各自包含 `bfs.cu` 和 `bfs` 執行檔：
 
-`bash tools/run_reshuffle.sh` compiles the three non-dynamic versions, tests
-the permutation implementation, and sequentially submits one Slurm GPU job per
-version and dataset. Each job runs 100 BFS trials with `DFQ_SHUFFLE=1` and
-`DFQ_REPEAT=100`. Each trial uses an independently seeded permutation (seeds
-1–100); all three implementations use the same permutations and original
-source vertex. The graph is remapped on the GPU before timing, and every result
-is compared against CPU BFS, including unreachable vertices. Logs contain
-permutation fingerprints and individual timings under the ignored `results/`
-directory. `python3 tools/summarize_reshuffle.py RESULTS_DIRECTORY` verifies
-the fingerprints and results before calculating the means.
+| 目錄 | 實作 |
+| --- | --- |
+| `base/` | BASE |
+| `base_dynamic/` | 動態版 BASE |
+| `dfq_g_2048/` | DFQ-G |
+| `dfq_g_2048_dynamic/` | 動態版 DFQ-G |
+| `dfq_s_2048/` | DFQ-S |
+| `dfq_s_2048_dynamic/` | 動態版 DFQ-S |
 
-The paper states that node numbers were first shuffled and that experiments
-were run 100 times; it does not explicitly say whether the graph was reshuffled
-for every run. This benchmark uses per-run reshuffling as requested.
-
-## Experimental work balancing
-
-`bash tools/benchmark_steal.sh` builds the existing baselines and experimental
-DFQ-G variants, then runs three rounds of the same 100 appu permutations on
-one Slurm GPU allocation. It also checks two larger graphs and runs an
-instrumented stealing build. Results and binaries are saved under `results/`.
-`python3 tools/summarize_steal.py RESULTS_DIRECTORY` checks the appu runs and
-prints the means.
-
-Compile the queue-stealing variant with, for example,
-`-DDFQ_STEAL_BATCH=32`. Each CTA first claims from its own global sub-queue,
-then cyclically scans other sub-queues, claiming batches with an atomic cursor.
-Adding `-DDFQ_CHUNK_SCHEDULER` instead selects a global batch scheduler over
-the sub-queues; this is dynamic scheduling, not queue stealing. The experiments
-use 82 CTAs. `-DDFQ_STEAL_STATS` instruments the queue-stealing variant; do
-not use its timings for comparisons.
-
-The experimental kernels use 16-bit atomic compare-and-swap for distance
-updates and an atomic termination flag. Existing baseline kernels retain their
-original non-atomic distance and termination accesses. Thus the comparison
-includes this correctness-related implementation difference as well as
-scheduling differences. `result.md` records the results and limitations.
-
-## Experimental scan scheduling
-
-Compile either non-dynamic DFQ implementation with `-DDFQ_WARP_STRIPED_SCAN`
-to distribute consecutive 32-node ranges across CTAs, or with
-`-DDFQ_BALANCED_SCAN` to split vertices into contiguous CTA ranges differing
-in size by at most one. These options are mutually exclusive and cannot be
-combined with `DFQ_STEAL_BATCH`. The default build still uses the original
-CTA-contiguous scan.
-
-`bash tools/benchmark_warp_scan.sh` builds BASE, the original, striped and
-balanced DFQ variants, and an index coverage test. It runs five rounds of 100 appu
-permutations in a Slurm GPU allocation, then checks larger graphs and collects
-CTA frontier counts in separately instrumented builds. The instrumented builds
-are not used for timings. Logs and binaries are saved under `results/`;
-`python3 tools/summarize_warp_scan.py RESULTS_DIRECTORY` validates and
-summarizes them. These variants retain the original kernels' non-atomic
-`cost`/`done` accesses; passing validation does not eliminate the race risk.
-
-`bash tools/benchmark_warp_datasets.sh` compares BASE, the original DFQ
-implementations, and both striped variants on the seven datasets other than
-appu. It submits one Slurm job per version and dataset, with 100 freshly
-shuffled trials per job. It validates every trial and permutation fingerprint;
-`python3 tools/summarize_warp_datasets.py RESULTS_DIRECTORY` regenerates the
-comparison. Run `python3 tools/test_summarize_warp_datasets.py` for report
-validation tests. Each comparison is from one job per version, so small
-differences need repeated independent jobs before drawing firm conclusions.
-
-`bash tools/benchmark_warp_datasets.sh --all-scan-modes` compares all three
-scan modes on all eight datasets, running the seven versions sequentially in
-one GPU allocation per dataset. Its summarizer verifies the physical GPU UUID
-for every version within each dataset. This reduces GPU-to-GPU differences but
-does not eliminate order or system-load effects; repeat independent jobs to
-confirm small differences.
-
-## Experimental DFQ-S optimization
-
-Compile DFQ-S with `-DDFQ_ADAPTIVE_SCAN -DFTR_SIZE_A=4096 -DDFQ_KNOWN_LEVEL`
-to select balanced scanning for graphs no larger than the total number of
-threads, use a 4096-entry shared queue per CTA, and use the current BFS level
-to compute discovered distances. The default build remains unchanged. This
-experimental kernel retains the original non-atomic `cost`/`done` accesses;
-passing tests does not establish freedom from data races.
-
-`bash tools/benchmark_aggregate_s.sh --known-level` compares this combination
-with original DFQ-S and the same combination without `DFQ_KNOWN_LEVEL`, using
-one GPU allocation per dataset and 100 shared reshuffle seeds. Set
-`DFQ_ORDER_OFFSET` to 0, 1 or 2 to rotate the execution order between runs.
-Other modes (`--tile-sizes`, `--queue-sizes`, `--queue-intermediate`, or no
-option) test the alternatives documented in `result.md`. GPU identity is
-queried through CUDA, and the kernel driver version from `/proc`, so an NVML
-failure is not silently treated as a successful `nvidia-smi` query. Logs,
-driver information, checksums and binaries are saved under `results/`.
-Use `python3 tools/test_summarize_aggregate_s.py` to test report validation.
-`--ablation` runs all eight combinations of adaptive scanning, 4096-entry
-queue and known-level updates; `DFQ_ORDER_OFFSET=4` rotates their execution
-order for a repeat. Its report includes single-factor and leave-one-out time
-reductions, which are conditional effects rather than additive contributions.
-
-## CTA load imbalance study
-
-See [load-imbalance-study.md](./load-imbalance-study.md) for the modeled CTA
-scan, frontier, and edge imbalance metrics and the 50 synthetic graph results.
-The model uses CPU BFS and the kernel's vertex assignment; it is not measured
-GPU idle time. The report includes reproduction commands and CSV data links.
-
-## Sources and interpretation
-
-| Input | Source | Interpretation |
-| --- | --- | --- |
-| amazon0302 | [SNAP](https://snap.stanford.edu/data/amazon0302.html) | Directed |
-| appu | [SuiteSparse Simon/appu](https://sparse.tamu.edu/Simon/appu) | Matrix row to column, directed; weights ignored |
-| com-lj | [SNAP](https://snap.stanford.edu/data/com-LiveJournal.html) | Undirected |
-| com-orkut | [SNAP](https://snap.stanford.edu/data/com-Orkut.html) | Undirected |
-| graph500-scale18-ef16 | [Graph500 generator](https://github.com/graph500/graph500) | Undirected; scale 18, edge factor 16 |
-| soc-catster | [Network Repository](https://nrvis.com/download/data/soc/soc-catster.zip) | Undirected; assumed to be the paper's `soc-castor` |
-| web-BerkStan | [SNAP](https://snap.stanford.edu/data/web-BerkStan.html) | Directed |
-| web-Google | [SNAP](https://snap.stanford.edu/data/web-Google.html) | Directed |
-
-The paper does not specify the original permutation or Graph500 seeds. These
-inputs use shuffle seed 42 and Graph500 seeds 1 and 2, so they are not claimed
-to be identical to the paper's graphs. The converter preserves duplicate edges
-and self-loops; for undirected graphs it adds the reverse of each non-self edge.
-It chooses a maximum-out-degree vertex as the BFS source, not a source verified
-against the paper. These preprocessing choices can affect measured performance.
-
-Each file starts with `vertices edges source`, followed by one `offset degree`
-pair per vertex and one `neighbor 1` pair per adjacency entry. The second edge
-value is ignored by the existing BFS programs.
-
-## Recreate CSR inputs from downloaded archives
-
-The commands below require a C/C++ compiler, Python 3, gzip and tar. They refuse
-to overwrite an existing output or `.tmp` file. Run from the repository root:
+從 repository 根目錄執行。此工作環境的 `nvcc` 不在預設 `PATH`，所以使用實際安裝路徑 `/usr/local/cuda/bin/nvcc`；其他環境可用 `NVCC=/your/cuda/bin/nvcc` 指定。編譯輸出先放在 `/tmp`，避免編譯失敗時誤跑 repository 裡舊的 `bfs` 執行檔。GPU 工作使用本機 Slurm `nvidia` partition：
 
 ```sh
-set -euo pipefail
-g++ -O3 -std=c++17 tools/edge_to_csr.cpp -o tools/edge_to_csr
-cc -O3 -std=c99 -Idatasets/raw/graph500-generator/generator \
-  tools/graph500_edges.c \
-  datasets/raw/graph500-generator/generator/{graph_generator,make_graph,splittable_mrg,utils}.c \
-  -o tools/graph500_edges
-mkdir -p datasets/csr
-gzip -cd datasets/raw/amazon0302.txt.gz | tools/edge_to_csr datasets/csr/amazon0302.txt directed edge 0 42
-tar -xOzf datasets/raw/appu.tar.gz appu/appu.mtx | tools/edge_to_csr datasets/csr/appu.txt directed matrix 14000 42
-gzip -cd datasets/raw/com-lj.ungraph.txt.gz | tools/edge_to_csr datasets/csr/com-lj.txt undirected edge 0 42
-gzip -cd datasets/raw/com-orkut.ungraph.txt.gz | tools/edge_to_csr datasets/csr/com-orkut.txt undirected edge 0 42
-tools/graph500_edges | tools/edge_to_csr datasets/csr/graph500-scale18-ef16.txt undirected edge 262144 42
-python3 -c 'import sys,zipfile,shutil; z=zipfile.ZipFile("datasets/raw/soc-catster.zip"); shutil.copyfileobj(z.open("soc-catster.edges"),sys.stdout.buffer)' | tools/edge_to_csr datasets/csr/soc-catster.txt undirected edge 0 42
-gzip -cd datasets/raw/web-BerkStan.txt.gz | tools/edge_to_csr datasets/csr/web-BerkStan.txt directed edge 0 42
-gzip -cd datasets/raw/web-Google.txt.gz | tools/edge_to_csr datasets/csr/web-Google.txt directed edge 0 42
+${NVCC:-/usr/local/cuda/bin/nvcc} -O3 -std=c++17 -arch=sm_120 \
+  dfq_s_2048/bfs.cu -o /tmp/dfq_s_2048_bfs &&
+srun -p nvidia --gres=gpu:nvidia:1 --cpus-per-task=2 -t 00:05:00 \
+  /tmp/dfq_s_2048_bfs datasets/csr/graph500-scale18-ef16.txt
 ```
 
-The Graph500 generator revision used here is
-`f89d643ce4aaae9a823d310c6ab2dd10e3d2982c`. `datasets/raw/SHA256SUMS`
-records checksums of the downloaded archives. A failed conversion can leave a
-`.tmp` file; inspect and remove that specific partial file before retrying.
-Run `python3 tools/test_edge_to_csr.py` for converter tests. To check a CSR:
+`sm_120` 是 RTX 5090 的 target；其他 GPU 請改成相符的 `-arch`，例如 RTX 3090 使用 `sm_86`。不加實驗編譯旗標時，使用原始 DFQ-S 行為。程式會執行 CPU BFS 作為正確性參考，並輸出 GPU 結果與時間。
+
+### 本機硬體實測
+
+已在本環境以 `/usr/local/cuda/bin/nvcc` 編譯，並透過 Slurm GPU allocation 實際執行上述流程。CUDA 查詢到的 GPU 為 **NVIDIA GeForce RTX 5090**，driver `595.112.07`：
+
+- 原始 DFQ-S + `graph500-scale18-ef16.txt`：`Dist = 4`、`Touch = 173923 / 262144`、`Error = 0`。
+- A+F+K + `appu.txt`：`Dist = 3`、`Touch = 14000 / 14000`、`Error = 0`；此圖的全圖最大出度低於 2048，因此 F 選用不含 splitting 的 fast path。
+
+先前若執行 `nvcc ...` 顯示 `Command 'nvcc' not found`，代表沒有編譯成功；shell 仍可能繼續執行下一行的舊 binary。上面的指令指定實際 `nvcc` 路徑，將輸出放到 `/tmp`，並用 `&&` 確保編譯成功後才執行，避免誤跑 repository 裡過期的執行檔。GPU 執行透過 `srun` 取得裝置；只在已確認有可用 GPU allocation 時，才直接執行 binary。
+
+常用執行環境變數：
 
 ```sh
-g++ -O3 -std=c++17 tools/verify_csr.cpp -o tools/verify_csr
-tools/verify_csr datasets/csr/amazon0302.txt
+srun -p nvidia --gres=gpu:nvidia:1 --cpus-per-task=2 -t 00:05:00 \
+  env DFQ_SHUFFLE=1 DFQ_REPEAT=100 /tmp/dfq_s_2048_bfs datasets/csr/appu.txt
 ```
 
-## Synthetic scan GPU experiments
+- `DFQ_SHUFFLE=1`：每次試驗重新排列頂點編號，保留 source 對應關係。
+- `DFQ_REPEAT=100`：執行 100 次；程式輸出平均時間和每次 CPU BFS 比對結果。
+- source 對照實驗的 `DFQ_SOURCE=<vertex-id>` 僅由以 `DFQ_BENCH_SOURCE` 編譯的測試程式支援，要求 source ID 在圖的頂點範圍內。
 
-First generate the 50-graph corpus following
-[load-imbalance-study.md](./load-imbalance-study.md). The GPU runner expects it
-at `results/load-imbalance-20261215/`, and requires Slurm and CUDA. From the
-repository root:
+## 3. 編譯實驗功能
 
-```sh
-bash tools/benchmark_synthetic_scans.sh 0
-bash tools/benchmark_synthetic_scans.sh 2
-python3 tools/test_summarize_synthetic_scans.py
-```
+以下實驗功能以編譯旗標選擇，預設關閉。A、F、K 的實際程式位置及用途如下：
 
-The offset rotates the order of the four versions; both runs reuse seeds 1–100.
-Each graph runs in its own GPU allocation. Logs, SHA256 checksums, per-sample
-kernel and host-observed BFS timings, and summaries are written under
-`results/synthetic-scans-*`; results are not tracked by Git. Revalidate a run
-with `python3 tools/summarize_synthetic_scans.py RESULTS_DIRECTORY`. Host timing
-excludes graph loading, shuffling and result verification; see
-[result.md](./result.md) for the complete measurement scope and limitations.
-
-## Controlled edge-skew experiments
-
-The following GPU experiments generate three directed graphs with matching
-vertex, edge, reachability and per-level frontier counts. They compare the
-original kernel with experimental fixed and rotating cross-CTA edge splitting;
-the profiling builds separately count edges and measure instrumented levels.
-The experimental flags are off by default and retain the original kernel's
-existing data-race risks.
-
-```sh
-bash tools/benchmark_edge_skew.sh 0
-bash tools/benchmark_edge_skew.sh 3
-python3 tools/test_edge_skew.py
-```
-
-For the additional star and appu checks, first prepare the synthetic corpus
-above and `datasets/csr/appu.txt`, then run:
-
-```sh
-bash tools/benchmark_edge_crosscheck.sh 0
-bash tools/benchmark_edge_crosscheck.sh 2
-```
-
-For the same four-version comparison on all eight original datasets:
-
-```sh
-bash tools/benchmark_edge_datasets.sh 0
-bash tools/benchmark_edge_datasets.sh 2
-python3 tools/summarize_edge_crosscheck.py RESULTS_DIRECTORY --eight
-python3 tools/summarize_edge_degrees.py datasets/csr/*.txt
-```
-
-The degree statistics describe the entire CSR input, not GPU work or only
-reachable vertices.
-
-These commands require Slurm and CUDA. Results, graph inputs and raw logs are
-written under Git-ignored `results/edge-skew-*`, `results/edge-crosscheck-*`,
-and `results/edge-datasets-*`.
-Revalidate a completed directory with the corresponding
-`tools/summarize_edge_skew.py` or `tools/summarize_edge_crosscheck.py`.
-See [result.md](./result.md) for timing definitions and negative results.
-
-## Adaptive edge-splitting experiments
-
-The following runs compare six DFQ-S variants on the eight datasets, and on
-maximum-degree, median-degree and three seeded random sources for Graph500 and
-soc-catster. The second run rotates the version order; both reuse shuffle seeds
-1–100. Source runs also collect separately instrumented per-level data.
-
-```sh
-bash tools/benchmark_adaptive_edge.sh datasets 0
-bash tools/benchmark_adaptive_edge.sh datasets 3
-bash tools/benchmark_adaptive_edge.sh sources 0
-bash tools/benchmark_adaptive_edge.sh sources 3
-python3 tools/summarize_adaptive_edge.py RESULTS_DIRECTORY datasets  # or sources
-python3 tools/test_summarize_adaptive_edge.py
-```
-
-These require Slurm, CUDA and the CSR inputs above. Results and binaries are
-written under Git-ignored `results/adaptive-edge-*`. The experimental flags
-are disabled by default. The graph fast path selects the non-splitting kernel
-when the entire graph has no vertex of degree at least 2048. The level-adaptive
-prototype additionally splits only when `H > 0`, `Eh > 8192`, and
-`100 * Eh > 10 * Ef`; these are initial experimental thresholds, not tuned
-constants. Profiling times include instrumentation and synchronization, and
-are not neighbor-only timings. Kernel timings exclude graph loading, including
-the graph-wide degree check. Existing non-atomic `cost`/`done` accesses remain
-a data-race risk. See [result.md](./result.md) for negative results and further
-measurement limitations.
-
-## Three-factor ablation
-
-### A, F and K: code and usage
-
-The three factors are compile-time options in
-[dfq_s_2048/bfs.cu](./dfq_s_2048/bfs.cu). They are **off by default**;
-building without their flags retains the original DFQ-S behavior.
-
-| Factor | Source locations | Compile flags | Behavior |
+| 名稱 | 編譯旗標 | 程式位置 | 做的事 |
 | --- | --- | --- | --- |
-| A: adaptive scanning | `CUDA_BFS_KERNEL_CG_NEW` in [bfs.cu](./dfq_s_2048/bfs.cu), and `dfq_balanced_scan_bounds` in [dfq_balanced_scan.cuh](./tools/dfq_balanced_scan.cuh) | `-DDFQ_ADAPTIVE_SCAN` | If the graph has at most `gridDim.x * blockDim.x` vertices, divide its vertices into nearly equal contiguous CTA ranges. Otherwise use the original scan assignment. With the benchmark's 82 CTAs and 1024 threads, the threshold is 83,968 vertices. |
-| F: graph fast path and rotating splitting | CSR degree reading, kernel dispatch and splitting in [bfs.cu](./dfq_s_2048/bfs.cu) | `-DDFQ_EDGE_SPLIT -DDFQ_EDGE_ROTATE -DDFQ_EDGE_FASTPATH` | During input loading, find the maximum out-degree of the entire graph. Below 2048, dispatch the kernel without splitting; otherwise, collect frontier vertices of degree at least 2048 and distribute their neighbor lists across CTAs with rotating starting positions. A layer with no such vertices skips the post-splitting barrier. |
-| K: known level | `VISIT_tiled` and the split-edge visiting loop in [bfs.cu](./dfq_s_2048/bfs.cu) | `-DDFQ_KNOWN_LEVEL` | Set a discovered vertex's distance to the current BFS iteration `iter + 1`, instead of reading the frontier vertex's distance and adding one. This does not require knowing the graph's maximum BFS depth in advance. |
+| A — Adaptive Scanning | `-DDFQ_ADAPTIVE_SCAN` | [dfq_s_2048/bfs.cu](./dfq_s_2048/bfs.cu) 的 BFS 掃描迴圈；範圍計算在 [tools/dfq_balanced_scan.cuh](./tools/dfq_balanced_scan.cuh) | 頂點數不超過 `82 × 1024 = 83,968` 時，平均分配連續掃描範圍給各 CTA；更大的圖沿用原始掃描分配。改善掃描頂點分配，不保證 frontier 或邊數也平均。 |
+| F — Graph Fast Path + Rotating Edge Splitting | `-DDFQ_EDGE_SPLIT -DDFQ_EDGE_ROTATE -DDFQ_EDGE_FASTPATH` | [dfq_s_2048/bfs.cu](./dfq_s_2048/bfs.cu) 的 CSR 出度統計、kernel dispatch 和高出度鄰居處理 | 全圖最大出度低於 2048 時選擇不含 splitting 的 kernel；否則把當層出度至少 2048 的 frontier 頂點列入清單，由多個 CTA 分塊處理其既有 CSR 鄰居。不同高出度頂點輪換起始 CTA。 |
+| K — Known Level | `-DDFQ_KNOWN_LEVEL` | 同一檔案中的 `VISIT_tiled` 及 edge-splitting visiting 路徑 | 利用目前 BFS 迭代層 `iter`，將新發現頂點距離設為 `iter + 1`，不必再讀取 frontier 頂點距離後加一；不需要預先提供整張圖的最大 BFS 深度。 |
 
-F is the **combined** splitting and graph-fast-path strategy used in the
-ablation, not the fast path alone. `DFQ_EDGE_FASTPATH` and `DFQ_EDGE_ROTATE`
-each require `DFQ_EDGE_SPLIT`. The separate `DFQ_EDGE_LEVEL_ADAPTIVE` option
-is not part of F or the three-factor ablation. The default queue capacity is
-2048; these factors do not enable the 4096-entry queue.
+F 是「輪換式 edge splitting＋圖級 fast path」的**複合因子**，不是 fast path 單獨效果。F 的 splitting 門檻 2048 是出度門檻；它和 queue 容量 2048 是不同設定。這組 A/F/K 實驗的 shared queue 預設仍為 2048，沒有啟用 4096 queue。另一個 `DFQ_EDGE_LEVEL_ADAPTIVE` 是逐層判斷切分的獨立實驗，不屬於上述 F。
 
-For example, build and run the complete A+F+K version on an RTX 5090:
+例如編譯並在 GPU 上執行 A+F+K：
 
 ```sh
-nvcc -O3 -std=c++17 -arch=sm_120 \
+${NVCC:-/usr/local/cuda/bin/nvcc} -O3 -std=c++17 -arch=sm_120 \
   -DDFQ_ADAPTIVE_SCAN \
   -DDFQ_EDGE_SPLIT -DDFQ_EDGE_ROTATE -DDFQ_EDGE_FASTPATH \
   -DDFQ_KNOWN_LEVEL \
-  dfq_s_2048/bfs.cu -o dfq_s_2048/bfs_afk
-DFQ_SHUFFLE=1 DFQ_REPEAT=100 ./dfq_s_2048/bfs_afk datasets/csr/appu.txt
+  dfq_s_2048/bfs.cu -o /tmp/dfq_s_2048_bfs_afk &&
+srun -p nvidia --gres=gpu:nvidia:1 --cpus-per-task=2 -t 00:05:00 \
+  /tmp/dfq_s_2048_bfs_afk datasets/csr/appu.txt
 ```
 
-Select any combination by including only the corresponding factor's flags;
-omit all flags for Base. `DFQ_SHUFFLE=1` and `DFQ_REPEAT=100` are optional
-runtime settings for the experiment: they run seeds 1–100 and validate every
-result against CPU BFS. They are not needed to enable A, F or K. The
-cooperative kernel requires a GPU capable of running all 82 CTAs concurrently;
-use an appropriate `-arch` for the target GPU. These experimental versions
-retain the original non-atomic `cost`/`done` accesses, so validation does not
-prove freedom from data races.
+## 4. 主要實驗腳本
 
-The [ablation runner](./tools/benchmark_three_factor.sh) maps the eight
-versions `base`, `scan`, `fast`, `level`, `scan_fast`, `scan_level`,
-`fast_level` and `all` to Base, A, F, K, A+F, A+K, F+K and A+F+K respectively.
+請在 repository 根目錄執行。benchmark 腳本通常會自行編譯實驗版本、提交 Slurm GPU 工作、比對 CPU BFS，並把執行檔、logs、CSV、checksum 和摘要放進 Git 忽略的 `results/` 子目錄。
 
-### Reproduce the ablation
+| 腳本 | 用途 |
+| --- | --- |
+| `tools/run_reshuffle.sh` | 編譯 BASE、DFQ-G、DFQ-S，對八個資料集做每次重新排列的基準比較；結果以 `tools/summarize_reshuffle.py RESULTS_DIR` 驗證／摘要。 |
+| `tools/benchmark_warp_scan.sh` | 在 appu 上比較原始、warp-striped 和 balanced scan；包含額外資料集正確性檢查及插樁。 |
+| `tools/benchmark_warp_datasets.sh` | 在八個原始資料集比較掃描模式；加 `--all-scan-modes` 執行全部掃描版本。 |
+| `tools/benchmark_aggregate_s.sh --ablation` | 舊的 DFQ-S 消融：Adaptive Scanning、4096 queue、Known Level 三因子的八種組合。這**不是** A/F/K 的消融。 |
+| `tools/benchmark_edge_skew.sh OFFSET` | 在受控合成圖測試 fixed／rotating edge splitting。 |
+| `tools/benchmark_edge_crosscheck.sh OFFSET` | 受控 star、appu 等圖的 splitting 交叉驗證。 |
+| `tools/benchmark_edge_datasets.sh OFFSET` | 在八個原始測資比較 edge splitting 版本。 |
+| `tools/benchmark_adaptive_edge.sh datasets OFFSET` | 在八個原始測資測試 adaptive edge-splitting 版本。 |
+| `tools/benchmark_adaptive_edge.sh sources OFFSET` | 在 Graph500、soc-catster 使用最大度數、中位數及隨機 sources 測試，並收集逐層插樁資料。 |
+| `tools/benchmark_synthetic_scans.sh OFFSET` | 對 50 張合成圖測量掃描版本；需先準備研究用合成圖 corpus。 |
+| `tools/benchmark_three_factor.sh OFFSET` | 在八個原始測資及 50 張合成圖測試 A/F/K 全部八種組合。 |
+| `tools/benchmark_three_factor_repeat.sh 2` | 使用第一批保存的執行檔，以另一個順序重測八個原始測資；需保留 `results/three-factor-20261215-141343/`。 |
 
-After preparing the eight CSR datasets and the 50-graph corpus above, run:
+`OFFSET` 用來輪換同一批版本的執行順序，不代表新增不同資料排列。常用操作：
 
 ```sh
+# A/F/K 八組消融，涵蓋八個真實測資及 50 張合成圖
 bash tools/benchmark_three_factor.sh 0
 bash tools/benchmark_three_factor.sh 4
-python3 tools/summarize_three_factor.py summarize RESULTS_DIRECTORY
-python3 tools/test_summarize_three_factor.py
+
+# 對既有第一批執行檔重測八個真實測資
+bash tools/benchmark_three_factor_repeat.sh 2
+
+# 彙整／重新驗證結果（把路徑替換成腳本輸出的 RESULTS_DIR）
+python3 tools/summarize_three_factor.py summarize RESULTS_DIR
+python3 tools/summarize_three_factor_repeat.py RESULTS_DIR results/three-factor-20261215-141343
 ```
 
-Each run compares all eight combinations of adaptive scanning, graph fast path
-with rotating edge splitting, and known-level updates. The second offset rotates
-execution order; both runs reuse shuffle seeds 1–100. Every graph has one
-Slurm allocation per run, and all eight versions use the same GPU and
-permutations within that allocation. The fast-path factor is a composite
-split-and-dispatch strategy, not an isolated measurement of dispatch.
-Outputs and checksums are saved in Git-ignored `results/three-factor-*`;
-[record.md](./record.md) explains the timing scope and results.
+A/F/K 三因子腳本要求八個 `datasets/csr/*.txt` 輸入，以及位於 `results/load-imbalance-20261215/` 的 50 張合成圖和 `graph-summary.csv`；合成圖生成方式見 [load-imbalance-study.md](./load-imbalance-study.md)。其他腳本的資料前置條件和完整重現指令，保留在 [data.md](./data.md)。
 
-To repeat just the eight datasets with the first batch's saved binaries and a
-third execution-order offset, run `bash tools/benchmark_three_factor_repeat.sh 2`.
-It requires the first batch directory and its original inputs. Revalidate with
-`python3 tools/summarize_three_factor_repeat.py RESULTS_DIRECTORY results/three-factor-20261215-141343`.
+常用摘要器的結果驗證測試：
+
+```sh
+python3 tools/test_summarize_three_factor.py
+python3 tools/test_summarize_adaptive_edge.py
+python3 tools/test_edge_skew.py
+```
+
+## 5. 這個專案加入了哪些改動
+
+- 在 DFQ-S 中加入可由編譯旗標選用的 **Adaptive Scanning**、**rotating Edge Splitting／Graph Fast Path**、**Known Level**，保留不加旗標時的原始掃描與 BFS 路徑。
+- 加入其他掃描排程實驗（warp-striped、balanced）、queue 容量和 frontier/edge 工作量插樁；個別實驗模式不可任意混用，程式有編譯期檢查。
+- 新增 benchmark、彙整及測試腳本，用相同排列比較版本，記錄 GPU identity、輸入／source checksum、逐次時間，並以 CPU BFS 驗證結果。
+- 新增 50 張合成圖的 load-imbalance 模型、受控 edge-skew 實驗和逐層分析；模型 imbalance 指標是工作量估計，**不是 GPU utilization 或 idle time**。
+- 實驗數據和大圖輸入放在 Git 忽略的 `results/`、`datasets/`；研究方法、限制及完整結果見 [result.md](./result.md)、[record.md](./record.md)、[report.md](./report.md) 與 [load-imbalance-study.md](./load-imbalance-study.md)。
+
+**正確性與重現限制：**CPU BFS 通過代表該次輸出與參考結果一致，不代表 kernel 已無資料競爭。原始 kernel 的 `cost`／`done` 有非原子跨執行緒存取風險；部分實驗版本另有不同同步／更新方式。CUDA sanitizer 通過也不能單獨證明無 race。GPU 型號、driver、時脈、Slurm 負載、source 和圖的生成方式都會影響結果；重現論文數據時須留意本機硬體和資料是否相同。
+
+## 6. 文件索引
+
+- [data.md](./data.md)：原 README 全文，含資料來源、CSR 重建及各類既有實驗腳本細節。
+- [result.md](./result.md)：完整實驗結果與負面結果。
+- [record.md](./record.md)：A/F/K 消融實驗方法和三批結果。
+- [load-imbalance-study.md](./load-imbalance-study.md)：50 張合成圖與 CTA 不均衡指標。
+- [report.md](./report.md)：Adaptive Scanning 的研究報告。

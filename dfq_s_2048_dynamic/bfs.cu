@@ -103,6 +103,7 @@ int main(int argc, char* argv[])
 	int* edge;
 	short* cost;
 	int* count;
+    
     cudaMallocManaged(&node, sizeof(Node)*(*NUM_NODES));
     cudaMallocManaged(&edge, sizeof(int)*NUM_EDGES);
     cudaMallocManaged(&cost, sizeof(short)*(*NUM_NODES));
