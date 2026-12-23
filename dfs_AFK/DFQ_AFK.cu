@@ -114,6 +114,7 @@ __global__ void CUDA_BFS_KERNEL_CG_NEW(Node *node, int *edge, short *cost, bool 
 #endif
             bool is_frontier = in_range && cost[idx] == iter && node[idx].length;
 #ifdef DFQ_EDGE_SPLIT
+            // 辨識 High-Degree Vertex
             if constexpr (Split) {
                 // [F1] 同一頂點只走一條路徑，避免重複展開。
                 if (is_frontier && node[idx].length >= 2048) {
@@ -142,6 +143,8 @@ __global__ void CUDA_BFS_KERNEL_CG_NEW(Node *node, int *edge, short *cost, bool 
             VISIT_tiled(tile_S, node, edge, cost, done, ftr_AQ[j], iter);
         }
 #ifdef DFQ_EDGE_SPLIT
+
+        // 把工作分給整個 Grid
         if constexpr (Split) {
             // [F2] 等所有 CTA 都寫完當層的 split list 再讀。
             grid.sync();
